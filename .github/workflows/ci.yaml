@@ -4,98 +4,143 @@ on:
   push:
     branches:
       - main
+      - trivy  # La branche trivy déclenche aussi le pipeline pour pouvoir le tester
 
 env:
   IMAGE_NAME: ci-html
-  # BUG BONUS — TAG hardcodé : utiliser le SHA git pour traçabilité
+  # Utilisation du SHA git au lieu d'un tag hardcodé :
+  # chaque commit produit une image unique et traçable
   IMAGE_TAG: ${{ github.sha }}
   DOCKER_REGISTRY: ${{ secrets.DOCKERHUB_USERNAME }}
 
 jobs:
 
-  # ===============================
-  # JOB 1 - CI : BUILD + PUSH + SCAN
-  # ===============================
+  
+  # JOB 1 
+  
+  # Responsabilité unique : construire l'image et la pousser
+  # sur Docker Hub pour qu'elle soit disponible pour le scan
   ci:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout source code
+        # Récupère le code source du repository sur le runner
         uses: actions/checkout@v4
 
       - name: Display variables
+        # Affiche les variables d'environnement pour faciliter le débogage
         run: |
           echo "IMAGE_NAME: $IMAGE_NAME"
           echo "IMAGE_TAG: $IMAGE_TAG"
           echo "DOCKER_REGISTRY: $DOCKER_REGISTRY"
 
       - name: Login to Docker Hub
+        # Authentification via token (plus sécurisé qu'un mot de passe)
+        # DOCKERHUB_TOKEN est un Access Token généré depuis hub.docker.com
         run: |
           echo "${{ secrets.DOCKERHUB_TOKEN }}" | \
           docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin
 
       - name: Build Docker image
+        # Construction de l'image avec le tag SHA pour la traçabilité
         run: |
           docker build -t $DOCKER_REGISTRY/$IMAGE_NAME:$IMAGE_TAG .
 
       - name: Verify image
+        # Vérifie que l'image est bien présente localement avant le push
         run: |
           docker image ls | grep $IMAGE_NAME
 
       - name: Push Docker image
+        # Push vers Docker Hub — l'image doit être disponible
+        # sur le registry AVANT que Trivy puisse la scanner
         run: |
           docker push $DOCKER_REGISTRY/$IMAGE_NAME:$IMAGE_TAG
 
-      # BUG 1 CORRIGÉ — image-ref pointait sur "ci-html-demo:latest" (image inexistante)
-      # au lieu de l'image qu'on vient de construire et pousser.
-      # BUG 5 CORRIGÉ — version @0.20.0 trop ancienne → base de données CVE périmée.
+  
+  # JOB 2 - SCAN TRIVY 
+  
+  # Placé AVANT le job deploy : si une vulnérabilité CRITICAL ou HIGH
+  # est détectée, le pipeline s'arrête et le déploiement n'a pas lieu.
+  # C'est le principe du "shift-left security" — bloquer tôt, pas tard.
+  scan-trivy:
+    runs-on: ubuntu-latest
+    # Dépend de ci : l'image doit être construite et pushée avant d'être scannée
+    needs: ci
+
+    steps:
+      - name: Login to Docker Hub
+        # Nécessaire pour que Trivy puisse pull l'image depuis Docker Hub
+        run: |
+          echo "${{ secrets.DOCKERHUB_TOKEN }}" | \
+          docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin
+
       - name: Run Trivy vulnerability scanner
+        # Action officielle Trivy (aquasecurity/trivy-action@master)
+        # @master garantit une base de données CVE toujours à jour
+        # @0.20.0 était trop ancienne — des CVEs récentes passaient inaperçues
         uses: aquasecurity/trivy-action@master
         with:
+          # Pointe exactement sur l'image construite dans le job ci
+          # (même SHA) — pas d'ambiguïté possible sur ce qui est scanné
           image-ref: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+
+          # Affichage en tableau lisible dans les logs GitHub Actions
           format: table
+
+          # Bloque le pipeline si une vulnérabilité HIGH ou CRITICAL est trouvée
+          # exit-code: 1 → le job échoue → deploy ne se déclenche pas
           severity: CRITICAL,HIGH
           exit-code: 1
+
+          # Cible OS et bibliothèques applicatives
           vuln-type: os,library
+
+          # Ignore les CVEs sans correctif disponible pour éviter
+          # les faux positifs bloquants sur des vulnérabilités non patchables
           ignore-unfixed: true
 
-  # ===============================
-  # JOB 2 - CD : DEPLOY
-  # ===============================
+  
+  # JOB 3 - CD : DEPLOY
+  
+  # Ne se déclenche QUE si scan-trivy est passé avec succès.
+  # needs: [ci, scan-trivy] garantit les deux conditions :
+  # image construite ET aucune vulnérabilité critique détectée.
   deploy:
-    needs: ci
-    # BUG 3 CORRIGÉ — "aws-runner" n'est pas un runner GitHub Actions standard.
-    # Il faut soit déclarer un self-hosted runner sur votre instance AWS,
-    # soit utiliser ubuntu-latest et déployer via SSH (solution portable ci-dessous).
+    needs: [ci, scan-trivy]
     runs-on: ubuntu-latest
 
     steps:
-      # BUG 2 CORRIGÉ — l'étape 'echo "Hello deploy"' avait le même nom
-      # que l'étape suivante ("Pull latest image") et n'avait aucune utilité.
-      # Remplacée par un login Docker Hub, nécessaire avant tout docker pull.
-
-      # BUG 4 CORRIGÉ — le job deploy n'avait aucun docker login.
-      # Un docker pull sur une image privée échoue sans authentification.
       - name: Login to Docker Hub
+        # Authentification requise pour docker pull sur une image privée
+        # Manquait dans la version originale → causait une erreur 401
         run: |
           echo "${{ secrets.DOCKERHUB_TOKEN }}" | \
           docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin
 
       - name: Pull latest image
+        # Télécharge l'image depuis Docker Hub sur le serveur de déploiement
         run: |
           docker pull $DOCKER_REGISTRY/$IMAGE_NAME:$IMAGE_TAG
 
       - name: Stop existing container
+        # Arrête le conteneur en cours sans faire échouer le job
+        # si aucun conteneur ne tourne (|| true)
         run: |
           docker stop ci-app || true
 
       - name: Remove old container
+        # Supprime l'ancien conteneur pour libérer le nom "ci-app"
+        # || true évite l'échec si le conteneur n'existe pas encore
         run: |
           docker rm ci-app || true
 
       - name: Run new container
+        # Lance le nouveau conteneur en mode détaché (-d)
+        # sur le port 80, avec le nom ci-app pour pouvoir le gérer facilement
         run: |
           docker run -d \
             -p 80:80 \
-            --name ci-app  \
+            --name ci-app \
             $DOCKER_REGISTRY/$IMAGE_NAME:$IMAGE_TAG
