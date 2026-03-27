@@ -1,6 +1,9 @@
 # Use official Nginx image as base (for serving static content)
 FROM nginx:alpine
 
+# Mettre à jour les paquets Alpine pour corriger les vulnérabilités (zlib CVE-2026-22184)
+RUN apk update && apk upgrade --no-cache
+
 # Copy our app files into the default Nginx document root (/usr/share/nginx/html)
 COPY index.html /usr/share/nginx/html/
 COPY elements.html /usr/share/nginx/html/
