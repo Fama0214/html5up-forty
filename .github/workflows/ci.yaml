@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - main
-      - trivy  # La branche trivy déclenche aussi le pipeline pour pouvoir le tester
+      - trivy  # La  branche trivy déclenche aussi le pipeline pour pouvoir le tester
 
 env:
   IMAGE_NAME: ci-html
